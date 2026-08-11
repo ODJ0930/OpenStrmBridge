@@ -123,7 +123,7 @@ describe('STRM stale-file cleanup integration', () => {
       path.join(dataDirectory, 'tasks.json'),
       JSON.stringify([
         {
-          directoryTimeCheck: false,
+          directoryTimeCheck: true,
           id: taskId,
           incremental: true,
           name: 'Cleanup Task',
@@ -282,10 +282,35 @@ describe('STRM stale-file cleanup integration', () => {
       generated: 0,
       ok: true,
       partial: false,
+      scannedDirectories: 2,
       skipped: 1,
+      skippedDirectories: 1,
       status: 'succeeded',
     })
     expect(run.task.status).toBe('succeeded')
     expect(run.task.lastLog).toContain('生成 0 个，跳过 1 个，失败 0 个')
+    expect(run.task.lastLog).toContain('跳过未变化目录:')
+    expect(run.task.lastLog).not.toContain(`读取目录: ${seasonDirectory}`)
+  }, 20_000)
+
+  it('rescans an unchanged directory when an indexed output is missing', async () => {
+    const outputFile = path.join(
+      outputDirectory,
+      'Renamed Show',
+      'Season 01',
+      'Another Name S01E01.strm',
+    )
+    await unlink(outputFile)
+
+    const run = await runTask()
+
+    expect(run.result).toMatchObject({
+      generated: 1,
+      scannedDirectories: 3,
+      skippedDirectories: 0,
+      status: 'succeeded',
+    })
+    expect(await exists(outputFile)).toBe(true)
+    expect(run.task.lastLog).toContain(`读取目录: ${seasonDirectory}`)
   }, 20_000)
 })

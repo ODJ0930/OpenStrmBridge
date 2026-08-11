@@ -113,6 +113,7 @@ describe('AI rename local-storage integration', () => {
   let multiVersionLibraryDirectory
   let moveLibraryDirectory
   let nestedLibraryDirectory
+  let openListModified = '2026-01-01T00:00:00Z'
   let preStrmLibraryDirectory
   let strmOutputDirectory
   const openListTree = new Map()
@@ -210,6 +211,7 @@ describe('AI rename local-storage integration', () => {
       path.join(managedSeasonDirectory, 'Rick.and.Morty.S05E01.mkv'),
       'managed-season',
     )
+    await writeFile(path.join(managedSeasonDirectory, 'poster.jpg'), 'managed-poster')
     await writeFile(path.join(managedUnknownDirectory, 'Unknown.Video.mkv'), 'unknown')
     preStrmLibraryDirectory = path.join(tempDirectory, 'pre-strm-library')
     const preStrmSeasonDirectory = path.join(preStrmLibraryDirectory, 'Rick.and.Morty.S07.1080p')
@@ -421,7 +423,7 @@ describe('AI rename local-storage integration', () => {
       if (request.url === '/api/fs/list') {
         const content = listVirtualChildren(openListTree, payload.path).map((entry) => ({
           is_dir: entry.kind === 'folder',
-          modified: '2026-01-01T00:00:00Z',
+          modified: openListModified,
           name: entry.name,
           size: entry.kind === 'file' ? 1024 : 0,
         }))
@@ -1478,6 +1480,35 @@ describe('AI rename local-storage integration', () => {
       ]),
     )
 
+    await writeFile(path.join(renamedManagedDirectory, 'poster.jpg'), 'managed-poster-updated')
+    const sidecarOnlyRunResponse = await fetch(
+      `${backendBaseUrl}/api/ai-rename/tasks/${encodeURIComponent(taskId)}/run`,
+      { headers, method: 'POST' },
+    )
+    expect(sidecarOnlyRunResponse.status).toBe(202)
+    job = (await sidecarOnlyRunResponse.json()).job
+
+    for (
+      let attempt = 0;
+      attempt < 100 && !['completed', 'partial', 'failed'].includes(job.status);
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      job = await (
+        await fetch(`${backendBaseUrl}/api/ai-rename/tasks/${encodeURIComponent(taskId)}/result`, {
+          headers,
+        })
+      ).json()
+    }
+
+    expect(job.status, JSON.stringify(job, null, 2)).toBe('completed')
+    expect(job.incrementalInventory).toMatchObject({
+      inventoryGroups: 2,
+      submittedGroups: 0,
+      unchangedGroups: 2,
+    })
+    expect(aiRequestPayloads).toHaveLength(aiRequestCountAfterInitialRun)
+
     await writeFile(renamedManagedFile, 'managed-season-content-updated')
     const changedRunResponse = await fetch(
       `${backendBaseUrl}/api/ai-rename/tasks/${encodeURIComponent(taskId)}/run`,
@@ -1681,6 +1712,73 @@ describe('AI rename local-storage integration', () => {
     expect(
       openListTree.has('/tv/黑镜 (Black Mirror) (2011)/Season 03/黑镜 (Black Mirror) - S03E01.mkv'),
     ).toBe(true)
+  }, 20_000)
+
+  it('treats equivalent OpenList modification-time formats as the same AI baseline', async () => {
+    const headers = {
+      'Content-Type': 'application/json',
+      Origin: backendBaseUrl,
+      Referer: `${backendBaseUrl}/ai-rename-tasks`,
+    }
+    const taskId = 'openlist-time-normalization-task'
+    const runManagedTask = async () => {
+      const response = await fetch(
+        `${backendBaseUrl}/api/ai-rename/tasks/${encodeURIComponent(taskId)}/run`,
+        { headers, method: 'POST' },
+      )
+      expect(response.status).toBe(202)
+      let job = (await response.json()).job
+
+      for (
+        let attempt = 0;
+        attempt < 100 && !['completed', 'partial', 'failed'].includes(job.status);
+        attempt += 1
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        job = await (
+          await fetch(
+            `${backendBaseUrl}/api/ai-rename/tasks/${encodeURIComponent(taskId)}/result`,
+            { headers },
+          )
+        ).json()
+      }
+
+      return job
+    }
+
+    const saveResponse = await fetch(
+      `${backendBaseUrl}/api/ai-rename/tasks/${encodeURIComponent(taskId)}`,
+      {
+        body: JSON.stringify({
+          allowMove: false,
+          extraPrompt: '',
+          name: 'OpenList 时间归一化测试',
+          path: '/tv',
+          storageId: 'openlist-test',
+          useTmdb: false,
+        }),
+        headers,
+        method: 'PUT',
+      },
+    )
+    expect(saveResponse.status).toBe(200)
+
+    let job = await runManagedTask()
+    expect(job.status, JSON.stringify(job, null, 2)).toBe('completed')
+    expect(job.incrementalInventory).toMatchObject({ submittedGroups: 1, unchangedGroups: 0 })
+    const aiRequestCountAfterBaseline = aiRequestPayloads.length
+
+    openListModified = 'Thu, 01 Jan 2026 00:00:00 GMT'
+    job = await runManagedTask()
+    expect(job.status, JSON.stringify(job, null, 2)).toBe('completed')
+    expect(job.incrementalInventory).toMatchObject({ submittedGroups: 0, unchangedGroups: 1 })
+    expect(aiRequestPayloads).toHaveLength(aiRequestCountAfterBaseline)
+
+    const deleteResponse = await fetch(
+      `${backendBaseUrl}/api/ai-rename/tasks/${encodeURIComponent(taskId)}`,
+      { headers, method: 'DELETE' },
+    )
+    expect(deleteResponse.status).toBe(200)
   }, 20_000)
 
   it('renames WebDAV entries with MOVE and Overwrite disabled', async () => {

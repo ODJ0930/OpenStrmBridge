@@ -70,7 +70,8 @@ const defaultAiRenamePromptTemplate = [
   '广告图片、网站宣传文件、发布组与画质编码信息应忽略；无法可靠识别的条目不要猜测。',
   '字幕、NFO、海报等附属文件只在能可靠关联视频时标记。',
 ].join('\n')
-const AI_RENAME_LOGICAL_GROUPING_VERSION = 6
+const AI_RENAME_LOGICAL_GROUPING_VERSION = 7
+const STRM_DIRECTORY_STATE_VERSION = 1
 const AI_RENAME_DEFAULT_MAX_VIDEOS_PER_REQUEST = 100
 const AI_RENAME_MIN_VIDEOS_PER_REQUEST = 1
 const AI_RENAME_MAX_VIDEOS_PER_REQUEST = 1000
@@ -84,6 +85,7 @@ const tasksFile = path.join(dataDir, 'tasks.json')
 const aiRenameTasksFile = path.join(dataDir, 'ai-rename-tasks.json')
 const aiRenameIncrementalStateFile = path.join(dataDir, 'ai-rename-incremental-state.json')
 const strmIndexFile = path.join(dataDir, 'strm-index.json')
+const strmDirectoryStateFile = path.join(dataDir, 'strm-directory-state.json')
 const runtimeConfigFile =
   process.env.OPENSTRMBRIDGE_RUNTIME_CONFIG_FILE?.trim() ||
   path.join(dataDir, 'runtime-config.json')
@@ -1117,6 +1119,57 @@ function getManagedAiRenameIncrementalStateKey(taskId) {
   return `ai-rename-task:${String(taskId ?? '').trim()}`
 }
 
+let strmDirectoryStateMutationQueue = Promise.resolve()
+
+async function readStrmDirectoryState() {
+  await ensureDataDir()
+
+  try {
+    const content = await readFile(strmDirectoryStateFile, 'utf8')
+    const parsed = JSON.parse(content)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return {}
+    }
+
+    throw error
+  }
+}
+
+async function writeStrmDirectoryState(state) {
+  await ensureDataDir()
+  await writeFile(`${strmDirectoryStateFile}.tmp`, JSON.stringify(state, null, 2), 'utf8')
+  await rename(`${strmDirectoryStateFile}.tmp`, strmDirectoryStateFile)
+}
+
+function mutateStrmDirectoryState(mutator) {
+  const mutation = strmDirectoryStateMutationQueue.then(async () => {
+    const currentState = await readStrmDirectoryState()
+    const nextState = await mutator(currentState)
+    await writeStrmDirectoryState(nextState)
+    return nextState
+  })
+
+  strmDirectoryStateMutationQueue = mutation.catch(() => undefined)
+  return mutation
+}
+
+async function saveStrmDirectoryTaskState(taskId, taskState) {
+  return mutateStrmDirectoryState((currentState) => ({
+    ...currentState,
+    [String(taskId ?? '')]: taskState,
+  }))
+}
+
+async function deleteStrmDirectoryTaskState(taskId) {
+  return mutateStrmDirectoryState((currentState) => {
+    const nextState = { ...currentState }
+    delete nextState[String(taskId ?? '')]
+    return nextState
+  })
+}
+
 async function readStrmIndex() {
   try {
     const content = await readFile(strmIndexFile, 'utf8')
@@ -1620,7 +1673,10 @@ async function deleteTask(taskId) {
   const tasks = await readTasks()
   const nextTasks = tasks.filter((item) => item.id !== taskId)
   await writeTasks(nextTasks)
-  await deleteAiRenameIncrementalTaskState(taskId).catch(() => undefined)
+  await Promise.all([
+    deleteAiRenameIncrementalTaskState(taskId).catch(() => undefined),
+    deleteStrmDirectoryTaskState(taskId).catch(() => undefined),
+  ])
   return nextTasks.length !== tasks.length
 }
 
@@ -1870,6 +1926,17 @@ function parseSizedNumber(sizeText) {
 
   const size = Number.parseInt(sizeText, 10)
   return Number.isNaN(size) ? undefined : size
+}
+
+function normalizeStorageModifiedTime(value) {
+  const rawValue = String(value ?? '').trim()
+
+  if (!rawValue) {
+    return ''
+  }
+
+  const milliseconds = Date.parse(rawValue)
+  return Number.isFinite(milliseconds) ? new Date(milliseconds).toISOString() : rawValue
 }
 
 function parseWebDavEntries(xml, requestUrl, endpoint) {
@@ -3706,7 +3773,7 @@ function createAiRenameGroupRecords(entries, extensionSets, storage, operationRo
 
       return {
         ...record,
-        fingerprint: createAiRenameGroupFingerprint(groupEntries, record),
+        fingerprint: createAiRenameGroupFingerprint(groupEntries, record, extensionSets),
       }
     })
     .filter((record) =>
@@ -3730,17 +3797,24 @@ async function scanAiRenameLogicalInventory(storage, requestedPath, job, extensi
   }
 }
 
-function createAiRenameGroupFingerprint(groupEntries, groupMetadata = {}) {
+function createAiRenameGroupFingerprint(groupEntries, groupMetadata = {}, extensionSets) {
   const inventory = groupEntries
-    .filter((entry) => entry.kind !== 'file' || !isSubtitleFileName(entry.name))
-    .map((entry) => ({
-      eligible: entry.eligible === true,
-      kind: entry.kind,
-      name: entry.name,
-      relativePath: String(entry.relativePath ?? '').replaceAll('\\', '/'),
-      size: entry.kind === 'file' ? String(entry.size ?? '') : '',
-      updatedAt: entry.kind === 'file' ? String(entry.updatedAt ?? '') : '',
-    }))
+    .filter(
+      (entry) =>
+        entry.kind === 'folder' || (entry.eligible === true && !isSubtitleFileName(entry.name)),
+    )
+    .map((entry) => {
+      const isMedia = entry.kind === 'file' && isMediaFileName(entry.name, extensionSets)
+
+      return {
+        eligible: entry.eligible === true,
+        kind: entry.kind,
+        name: entry.name,
+        relativePath: String(entry.relativePath ?? '').replaceAll('\\', '/'),
+        size: isMedia ? String(entry.size ?? '') : '',
+        updatedAt: isMedia ? normalizeStorageModifiedTime(entry.updatedAt) : '',
+      }
+    })
     .sort((first, second) => {
       return (
         first.relativePath.localeCompare(second.relativePath) ||
@@ -8152,23 +8226,116 @@ async function cleanupStaleStrmFiles({
   }
 }
 
+function createStrmDirectoryConfigurationFingerprint(task, storage, strmSettings, settings) {
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        backendBaseUrl: shouldUseStrmRedirect(storage) ? getLocalBackendBaseUrl() : '',
+        proxyMountPath: settings.proxy302?.mountPath || defaultEmbyMountPath,
+        storage: {
+          accessMethod: storage.accessMethod,
+          endpoint: storage.endpoint,
+          id: storage.id,
+          localPath: storage.local?.path,
+          openListBasePath: storage.openlist?.basePath,
+          openListEncoding: storage.openlist?.enableUrlEncoding,
+          openListStrmBaseUrl: storage.openlist?.strmBaseUrl,
+          rootPath: storage.rootPath,
+        },
+        strm: {
+          mediaExtensions: strmSettings.mediaExtensions,
+          minMediaSizeMb: strmSettings.minMediaSizeMb,
+          outputRoot: strmSettings.outputRoot,
+        },
+        task: {
+          name: task.name,
+          path: task.path,
+        },
+        version: STRM_DIRECTORY_STATE_VERSION,
+      }),
+    )
+    .digest('hex')
+}
+
+function getReusableStrmDirectoryState(taskState, task, storage, configurationFingerprint) {
+  if (
+    taskState?.version !== STRM_DIRECTORY_STATE_VERSION ||
+    taskState?.configurationFingerprint !== configurationFingerprint ||
+    taskState?.storageId !== storage.id ||
+    !taskState?.path ||
+    !storagePathsEqual(storage, taskState?.path, task.path) ||
+    !Array.isArray(taskState?.directories)
+  ) {
+    return new Map()
+  }
+
+  return new Map(
+    taskState.directories
+      .filter((directory) => directory?.path)
+      .map((directory) => [getStoragePathStateKey(storage, directory.path), directory]),
+  )
+}
+
+function getTaskIndexEntriesInsideDirectory(previousIndexEntries, task, storage, directoryPath) {
+  return previousIndexEntries.filter(
+    (entry) =>
+      String(entry?.taskId ?? '') === String(task.id) &&
+      String(entry?.storageId ?? '') === String(storage.id) &&
+      entry?.sourcePath &&
+      isStoragePathInsideOrEqual(storage, entry.sourcePath, directoryPath),
+  )
+}
+
+async function areStrmIndexOutputsAvailable(entries) {
+  for (const entry of entries) {
+    if (!entry?.strmFile || !(await pathExists(path.resolve(String(entry.strmFile))))) {
+      return false
+    }
+
+    for (const subtitleFile of getIndexedSubtitleFiles(entry)) {
+      if (!(await pathExists(subtitleFile))) {
+        return false
+      }
+    }
+  }
+
+  return true
+}
+
 async function scanAndGenerateStrmEntries({
+  configurationFingerprint,
   logLines,
   outputDirectory,
+  previousDirectoryTaskState,
+  previousIndexEntries,
   settings,
   storage,
   strmSettings,
   task,
 }) {
-  const pendingDirectories = [task.path || '/']
+  const pendingDirectories = [{ path: task.path || '/', updatedAt: '' }]
   const scanThreadCount = normalizeStrmThreadCount(strmSettings?.threadCount)
   const strmIndexEntries = []
+  const indexedStrmFiles = new Set()
   const strmUrlContext = {}
   const claimedSubtitleFiles = new Set()
+  const currentDirectorySnapshots = new Map()
+  const previousDirectorySnapshots = getReusableStrmDirectoryState(
+    previousDirectoryTaskState,
+    task,
+    storage,
+    configurationFingerprint,
+  )
+  const canReuseDirectories =
+    task.incremental === true &&
+    task.directoryTimeCheck === true &&
+    previousDirectorySnapshots.size > 0 &&
+    Array.isArray(previousIndexEntries)
   const waiters = []
   let activeDirectories = 0
   let claimedDirectories = 0
   let scannedDirectories = 0
+  let skippedDirectories = 0
   let failedDirectories = 0
   let mediaFiles = 0
   let generated = 0
@@ -8204,12 +8371,12 @@ async function scanAndGenerateStrmEntries({
         return undefined
       }
 
-      const currentPath = pendingDirectories.shift()
+      const currentDirectory = pendingDirectories.shift()
 
-      if (currentPath) {
+      if (currentDirectory) {
         claimedDirectories += 1
         activeDirectories += 1
-        return currentPath
+        return currentDirectory
       }
 
       if (activeDirectories === 0) {
@@ -8243,6 +8410,8 @@ async function scanAndGenerateStrmEntries({
         logLines.push(`生成成功: ${result.relativeOutputFile}`)
       }
 
+      indexedStrmFiles.add(getResolvedLocalPathKey(result.indexEntry.strmFile))
+
       return result
     } catch (error) {
       failed += 1
@@ -8253,22 +8422,74 @@ async function scanAndGenerateStrmEntries({
 
   async function scanWorker() {
     while (true) {
-      const currentPath = await takeDirectory()
+      const currentDirectory = await takeDirectory()
 
-      if (!currentPath) {
+      if (!currentDirectory) {
         return
       }
+
+      const currentPath = currentDirectory.path
 
       try {
         const result = await listAllStorageEntries(storage, currentPath)
         const mediaEntries = []
         const subtitleEntries = []
+        const folderEntries = result.entries.filter((entry) => entry.kind === 'folder')
         scannedDirectories += 1
         logLines.push(`读取目录: ${result.path}`)
+        currentDirectorySnapshots.set(getStoragePathStateKey(storage, result.path), {
+          hasChildDirectories: folderEntries.length > 0,
+          path: result.path,
+          updatedAt: normalizeStorageModifiedTime(currentDirectory.updatedAt),
+        })
 
         for (const entry of result.entries) {
           if (entry.kind === 'folder') {
-            pendingDirectories.push(entry.path)
+            const updatedAt = normalizeStorageModifiedTime(entry.updatedAt)
+            const previousSnapshot = previousDirectorySnapshots.get(
+              getStoragePathStateKey(storage, entry.path),
+            )
+            const reusableEntries = getTaskIndexEntriesInsideDirectory(
+              previousIndexEntries,
+              task,
+              storage,
+              entry.path,
+            )
+            const canSkipDirectory =
+              canReuseDirectories &&
+              previousSnapshot?.hasChildDirectories === false &&
+              updatedAt &&
+              normalizeStorageModifiedTime(previousSnapshot.updatedAt) === updatedAt &&
+              (await areStrmIndexOutputsAvailable(reusableEntries))
+
+            if (canSkipDirectory) {
+              currentDirectorySnapshots.set(getStoragePathStateKey(storage, entry.path), {
+                hasChildDirectories: false,
+                path: entry.path,
+                updatedAt,
+              })
+              skippedDirectories += 1
+              mediaFiles += reusableEntries.length
+              skipped += reusableEntries.length
+
+              for (const reusableEntry of reusableEntries) {
+                const strmFileKey = getResolvedLocalPathKey(reusableEntry.strmFile)
+
+                if (!indexedStrmFiles.has(strmFileKey)) {
+                  strmIndexEntries.push({ ...reusableEntry })
+                  indexedStrmFiles.add(strmFileKey)
+                  const indexedSubtitles = getIndexedSubtitleFiles(reusableEntry)
+                  subtitleFiles += indexedSubtitles.length
+                  subtitlesSkipped += indexedSubtitles.length
+                }
+              }
+
+              logLines.push(
+                `跳过未变化目录: ${entry.path}（继承 ${reusableEntries.length} 条媒体索引）`,
+              )
+            } else {
+              pendingDirectories.push({ path: entry.path, updatedAt })
+            }
           } else if (isMediaEntry(entry, strmSettings)) {
             mediaEntries.push(entry)
           } else if (isSubtitleFileName(entry.name)) {
@@ -8376,6 +8597,7 @@ async function scanAndGenerateStrmEntries({
   }
 
   return {
+    directorySnapshots: [...currentDirectorySnapshots.values()],
     failedDirectories,
     failed,
     generated,
@@ -8383,6 +8605,7 @@ async function scanAndGenerateStrmEntries({
     scanLimitReached,
     scannedDirectories,
     skipped,
+    skippedDirectories,
     strmIndexEntries,
     subtitleFiles,
     subtitlesFailed,
@@ -8613,6 +8836,13 @@ async function executeTask(task, storage, strmSettings, settings = {}) {
 
   let previousIndexEntries = []
   let previousIndexAvailable = true
+  let previousDirectoryTaskState
+  const directoryConfigurationFingerprint = createStrmDirectoryConfigurationFingerprint(
+    task,
+    storage,
+    strmSettings,
+    settings,
+  )
 
   try {
     previousIndexEntries = await readStrmIndex()
@@ -8621,7 +8851,15 @@ async function executeTask(task, storage, strmSettings, settings = {}) {
     logLines.push(`读取旧 STRM 索引失败，将跳过失效文件清理: ${getErrorMessage(error)}`)
   }
 
+  try {
+    const directoryState = await readStrmDirectoryState()
+    previousDirectoryTaskState = directoryState[String(task.id)]
+  } catch (error) {
+    logLines.push(`读取目录增量状态失败，本次执行完整扫描: ${getErrorMessage(error)}`)
+  }
+
   let {
+    directorySnapshots,
     failedDirectories,
     failed,
     generated,
@@ -8629,6 +8867,7 @@ async function executeTask(task, storage, strmSettings, settings = {}) {
     scanLimitReached,
     scannedDirectories,
     skipped,
+    skippedDirectories,
     strmIndexEntries,
     subtitleFiles,
     subtitlesFailed,
@@ -8636,8 +8875,11 @@ async function executeTask(task, storage, strmSettings, settings = {}) {
     subtitlesSkipped,
     subtitlesUnmatched,
   } = await scanAndGenerateStrmEntries({
+    configurationFingerprint: directoryConfigurationFingerprint,
     logLines,
     outputDirectory,
+    previousDirectoryTaskState: previousIndexAvailable ? previousDirectoryTaskState : undefined,
+    previousIndexEntries,
     settings,
     storage,
     strmSettings,
@@ -8656,6 +8898,7 @@ async function executeTask(task, storage, strmSettings, settings = {}) {
   let subtitleCleanupFailed = 0
   let subtitleCleanupMissing = 0
   let subtitleCleanupShared = 0
+  let indexSynchronized = false
 
   if (
     previousIndexAvailable &&
@@ -8713,6 +8956,7 @@ async function executeTask(task, storage, strmSettings, settings = {}) {
       logLines.push(
         `已同步 STRM 索引: 当前 ${strmIndexEntries.length} 条，保留清理失败 ${cleanupResult.retainedEntries.length} 条`,
       )
+      indexSynchronized = true
     } catch (error) {
       failed += 1
       logLines.push(`同步 STRM 索引失败: ${getErrorMessage(error)}`)
@@ -8736,6 +8980,24 @@ async function executeTask(task, storage, strmSettings, settings = {}) {
     }
   }
 
+  if (cleanupAllowed && indexSynchronized && failed === 0) {
+    try {
+      await saveStrmDirectoryTaskState(task.id, {
+        configurationFingerprint: directoryConfigurationFingerprint,
+        directories: directorySnapshots,
+        path: task.path,
+        storageId: storage.id,
+        updatedAt: new Date().toISOString(),
+        version: STRM_DIRECTORY_STATE_VERSION,
+      })
+      logLines.push(
+        `目录增量状态已更新：记录 ${directorySnapshots.length} 个目录，本次跳过 ${skippedDirectories} 个未变化目录。`,
+      )
+    } catch (error) {
+      logLines.push(`更新目录增量状态失败，下次将执行完整扫描: ${getErrorMessage(error)}`)
+    }
+  }
+
   const finishedAt = new Date()
   const strmStatus = getTaskRunCompletionStatus({
     failed,
@@ -8751,7 +9013,7 @@ async function executeTask(task, storage, strmSettings, settings = {}) {
   const partial = status === 'partial'
 
   logLines.push(
-    `生成完成，共发现 ${mediaFiles} 个媒体文件，生成 ${generated} 个，跳过 ${skipped} 个，失败 ${failed} 个；发现字幕 ${subtitleFiles} 个，同步 ${subtitlesGenerated} 个，跳过未变化 ${subtitlesSkipped} 个，未匹配 ${subtitlesUnmatched} 个，字幕失败 ${subtitlesFailed} 个；目录读取失败 ${failedDirectories} 个，清理失效 STRM ${cleanupDeleted} 个、字幕 ${subtitleCleanupDeleted} 个。`,
+    `生成完成，共发现 ${mediaFiles} 个媒体文件，生成 ${generated} 个，跳过 ${skipped} 个，失败 ${failed} 个；读取目录 ${scannedDirectories} 个，跳过未变化目录 ${skippedDirectories} 个；发现字幕 ${subtitleFiles} 个，同步 ${subtitlesGenerated} 个，跳过未变化 ${subtitlesSkipped} 个，未匹配 ${subtitlesUnmatched} 个，字幕失败 ${subtitlesFailed} 个；目录读取失败 ${failedDirectories} 个，清理失效 STRM ${cleanupDeleted} 个、字幕 ${subtitleCleanupDeleted} 个。`,
   )
   logLines.push(`${formatLocalDateTime(finishedAt)} 任务完成`)
   logLines.finish(status)
@@ -8784,6 +9046,7 @@ async function executeTask(task, storage, strmSettings, settings = {}) {
       scanLimitReached,
       scannedDirectories,
       skipped,
+      skippedDirectories,
       startedAt: startedAt.toISOString(),
       status,
       subtitleCleanupDeleted,
