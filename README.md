@@ -465,9 +465,25 @@ release/                     本地便携发行包输出
 | `OPENSTRMBRIDGE_EMBY_PLUGIN_DIR`            | 自动探测                   | Emby 插件目录；Docker 中可显式挂载并设置      |
 | `OPENSTRMBRIDGE_EMBY_CONTAINER_NAME`        | `openstrmbridge-emby`      | 自动检测或重启 Emby 时优先使用的容器名        |
 | `OPENSTRMBRIDGE_TASK_SCHEDULER_INTERVAL_MS` | `60000`                    | 后台任务调度检查间隔，设为 `0` 可关闭         |
+| `OPENSTRMBRIDGE_SCAN_MEDIA_FILE_LIMIT`      | `5000`                     | 单次 STRM 扫描的媒体文件上限，超过即停止扫描  |
+| `OPENSTRMBRIDGE_SCAN_DIRECTORY_LIMIT`       | `2000`                     | 单次 STRM 扫描的目录上限，超过即停止扫描      |
 | `VITE_OPENSTRMBRIDGE_API_BASE_URL`          | `http://127.0.0.1:5174`    | 开发构建时的后端 API 地址                     |
 | `VITE_OPENSTRMBRIDGE_LOGIN_USER`            | `admin`                    | 首次构建默认账号                              |
 | `VITE_OPENSTRMBRIDGE_LOGIN_PASSWORD`        | `openstrmbridge`           | 首次构建默认密码                              |
+
+### Docker 反代与扫描上限
+
+通过 nginx 反向代理或外网访问 Docker 部署时，`OPENSTRMBRIDGE_BACKEND_PUBLIC_URL` 必须填写外网实际能访问到的地址（例如反代域名或公网 IP），不能保留默认的 `http://127.0.0.1:5174`。该值是 Ge2o 回调直链兑换接口以及 302 跳转所使用的后端地址；保留容器内地址时，302 会跳到客户端连不通的容器网段地址（这条排查结论来自 issue #3 的报告（@lilarcor））。
+
+媒体库规模较大、扫描在“达到扫描上限”处提前结束时，可以在 compose 的 `environment` 中调高 `OPENSTRMBRIDGE_SCAN_MEDIA_FILE_LIMIT` 与 `OPENSTRMBRIDGE_SCAN_DIRECTORY_LIMIT`，例如：
+
+```yaml
+environment:
+  OPENSTRMBRIDGE_SCAN_MEDIA_FILE_LIMIT: 50000
+  OPENSTRMBRIDGE_SCAN_DIRECTORY_LIMIT: 20000
+```
+
+（默认值与上限行为见 `server/storage-check-server.mjs`；示例数值来自维护者在 issue #3 评论中给出的配置。）
 
 ## 开发与发行
 
